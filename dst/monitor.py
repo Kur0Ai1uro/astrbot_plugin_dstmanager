@@ -20,12 +20,25 @@ from .store import PluginStore, format_local_time
 
 
 @dataclass
+class PendingJoin:
+    """已出现在大厅、但还没读到角色的玩家。"""
+
+    player: LobbyPlayer
+    polls: int = 0
+
+
+@dataclass
 class Snapshot:
     found: bool = False
     missing_streak: int = 0
     server: LobbyServer | None = None
     players: dict[str, LobbyPlayer] = field(default_factory=dict)
+    pending: dict[str, PendingJoin] = field(default_factory=dict)
     connected: int = 0
+
+
+# 角色没读到时最多等几轮再推“进入”。45 秒一轮，默认约等两轮（90 秒左右），兼容大内存慢加载。
+JOIN_PREFAB_WAIT_POLLS = 3
 
 
 class ServerMonitor:
@@ -74,10 +87,12 @@ class ServerMonitor:
         server.region = region or server.region
         token = str(config.get("klei_token") or "").strip()
         self.last_token_warning = ""
+        roster_ok = False
         if token and server.row_id:
             try:
                 details = await client.fetch_details(server.region, server.row_id, token)
                 apply_details(server, details)
+                roster_ok = server.roster_known
                 self.store.enrich_players(server.players)
             except LobbyError as exc:
                 self.last_token_warning = str(exc)
@@ -85,14 +100,20 @@ class ServerMonitor:
         elif not token:
             self.last_token_warning = "未配置 Token，无法显示玩家详情和谁进谁出。"
 
-        joined, left, messages = self._mark_found(config, server)
+        joined, left, messages = self._mark_found(
+            config, server, roster_ok=roster_ok
+        )
+        pending_keys = set(self.snapshot.pending)
+        settled_players = [
+            p for p in server.players if p.key not in pending_keys
+        ]
         if self._ready:
             await self.store.record_players(joined, joined=True)
             await self.store.record_players(left, joined=False)
-            if server.players:
-                await self.store.record_players(server.players, joined=None)
-        elif server.players:
-            await self.store.record_players(server.players, joined=None)
+            if settled_players:
+                await self.store.record_players(settled_players, joined=None)
+        elif settled_players:
+            await self.store.record_players(settled_players, joined=None)
         self.last_error = ""
         self.last_ok_at = time.monotonic()
         return self._after_poll(messages)
@@ -110,16 +131,15 @@ class ServerMonitor:
 
     def _mark_missing(self, config: dict[str, Any]) -> list[str]:
         threshold = max(1, int(config.get("offline_threshold") or 3))
-        was_found = self.snapshot.found
         self.snapshot.missing_streak += 1
+        if self.snapshot.missing_streak < threshold:
+            return []
+        was_found = self.snapshot.found
         self.snapshot.found = False
         self.snapshot.players = {}
+        self.snapshot.pending = {}
         self.snapshot.connected = 0
-        if (
-            was_found
-            and self.snapshot.missing_streak >= threshold
-            and bool(config.get("notify_online_offline", True))
-        ):
+        if was_found and bool(config.get("notify_online_offline", True)):
             title = (self.last_server.name if self.last_server else "") or "目标房间"
             return [
                 f"**[饥荒]** 「{md_escape(title)}」**已离开大厅**（可能关服、重启或未公开）。"
@@ -127,18 +147,105 @@ class ServerMonitor:
         return []
 
     def _mark_found(
-        self, config: dict[str, Any], server: LobbyServer
+        self,
+        config: dict[str, Any],
+        server: LobbyServer,
+        *,
+        roster_ok: bool = True,
     ) -> tuple[list[LobbyPlayer], list[LobbyPlayer], list[str]]:
         messages: list[str] = []
         prev = self.snapshot
         just_online = not prev.found
         incoming = {p.key: p for p in server.players if p.key}
-        old_keys = set(prev.players)
-        new_keys = set(incoming)
-        joined = [incoming[k] for k in new_keys - old_keys]
-        left = [prev.players[k] for k in old_keys - new_keys]
+        if roster_ok and not incoming and server.player_count > 0:
+            # 详情说有人在线，却没给出名单：按“名单不可用”处理，别把旧名单清空。
+            roster_ok = False
 
-        if just_online and bool(config.get("notify_online_offline", True)):
+        notify_online = bool(config.get("notify_online_offline", True))
+        notify_join = bool(config.get("notify_join_leave", True))
+
+        if not roster_ok:
+            if just_online and notify_online:
+                appear = [
+                    f"**[饥荒]** 「{md_escape(server.name)}」**已出现在大厅**"
+                    f"（{server.player_count}/{server.max_connections or '?'}）。"
+                ]
+                appear.extend(_online_digest(server))
+                messages.append("\n".join(appear))
+            elif not just_online and notify_join and prev.connected != server.player_count:
+                hint = ""
+                if self.last_token_warning:
+                    hint = f"；{self.last_token_warning}"
+                messages.append(
+                    f"**[饥荒]** 在线人数 **{prev.connected} → {server.player_count}**"
+                    f"（{server.player_count}/{server.max_connections or '?'}{hint}）"
+                )
+            self.last_server = server
+            self.snapshot = Snapshot(
+                found=True,
+                missing_streak=0,
+                server=server,
+                players=dict(prev.players),
+                pending=dict(prev.pending),
+                connected=server.player_count,
+            )
+            return [], [], messages
+
+        prev_by_user = {
+            player.userid: key
+            for key, player in prev.players.items()
+            if player.userid
+        }
+        prev_by_net = {
+            player.netid: key for key, player in prev.players.items() if player.netid
+        }
+        prev_by_name = {
+            (player.name or "").strip().lower(): key
+            for key, player in prev.players.items()
+            if (player.name or "").strip()
+        }
+
+        matched: dict[str, LobbyPlayer] = {}
+        matched_prev: set[str] = set()
+        joined_candidates: list[LobbyPlayer] = []
+        for key, player in incoming.items():
+            prev_key = _resolve_prev_key(
+                player, prev.players, prev_by_user, prev_by_net, prev_by_name
+            )
+            if prev_key:
+                matched[key] = prev.players[prev_key]
+                matched_prev.add(prev_key)
+            else:
+                joined_candidates.append(player)
+
+        left = [prev.players[key] for key in prev.players if key not in matched_prev]
+
+        pending_left = dict(prev.pending)
+        joined: list[LobbyPlayer] = []
+        next_pending: dict[str, PendingJoin] = {}
+        if not just_online:
+            for player in joined_candidates:
+                if (player.prefab or "").strip():
+                    joined.append(player)
+                    continue
+                # 刚进服还没选好角色：先记下来，下一轮读到角色再推一条进入。
+                item = _take_pending(pending_left, player)
+                polls = (item.polls if item else 0) + 1
+                if polls >= JOIN_PREFAB_WAIT_POLLS:
+                    joined.append(player)
+                else:
+                    next_pending[player.key] = PendingJoin(
+                        player=player, polls=polls
+                    )
+
+        if just_online:
+            for player in incoming.values():
+                if not (player.prefab or "").strip():
+                    fallback = self.store.known_prefab(player)
+                    if fallback:
+                        player.prefab = fallback
+
+        if just_online and notify_online:
             appear = [
                 f"**[饥荒]** 「{md_escape(server.name)}」**已出现在大厅**"
                 f"（{server.player_count}/{server.max_connections or '?'}）。"
@@ -148,28 +255,46 @@ class ServerMonitor:
 
         renames: list[tuple[str, str]] = []
         swaps: list[tuple[str, str, str]] = []
-        prev_by_net = {
-            player.netid: player for player in prev.players.values() if player.netid
-        }
-        for player in incoming.values():
-            previous = prev.players.get(player.key) or prev_by_net.get(player.netid)
-            if not previous or not player.name:
-                continue
-            if previous.name and previous.name != player.name:
-                old = self.store.adopt_rename(player) or previous.name
-                if old and old != player.name:
-                    renames.append((old, player.name))
-            old_prefab = (previous.prefab or "").strip()
-            new_prefab = (player.prefab or "").strip()
-            if new_prefab and old_prefab.lower() != new_prefab.lower():
-                swaps.append(
-                    (
-                        player.name,
-                        character_name(old_prefab),
-                        character_name(new_prefab),
+        if not just_online:
+            for key, player in incoming.items():
+                previous = matched.get(key)
+                if previous is None or not player.name:
+                    continue
+                if previous.name and previous.name != player.name:
+                    old = self.store.adopt_rename(player) or previous.name
+                    if old and old != player.name:
+                        renames.append((old, player.name))
+                old_prefab = (previous.prefab or "").strip()
+                new_prefab = (player.prefab or "").strip()
+                if not new_prefab and old_prefab:
+                    # 上下洞穴或跨世界慢加载时大厅角色会短暂变空：沿用已知角色，
+                    # 避免下一轮加载完重复误报“未选角色 → 原角色”。
+                    player.prefab = previous.prefab
+                    new_prefab = old_prefab
+                # 上一轮还没读到角色时，这一轮读到的角色是“首次”而不是“更换”。
+                if old_prefab and new_prefab and old_prefab.lower() != new_prefab.lower():
+                    swaps.append(
+                        (
+                            player.name,
+                            character_name(old_prefab),
+                            character_name(new_prefab),
+                        )
                     )
-                )
-        if not just_online and bool(config.get("notify_join_leave", True)):
+
+        # 给超时仍未读到角色的进服玩家、或同轮正在后台等待加载的老玩家补上历史角色，
+        # 保证推送正文、在线表格与快照一致，后续加载完成也不会再推“更换角色”。
+        for player in joined:
+            if not (player.prefab or "").strip():
+                fallback = self.store.known_prefab(player)
+                if fallback:
+                    player.prefab = fallback
+        for pending_item in next_pending.values():
+            if not (pending_item.player.prefab or "").strip():
+                fallback = self.store.known_prefab(pending_item.player)
+                if fallback:
+                    pending_item.player.prefab = fallback
+
+        if not just_online and notify_join:
             lines: list[str] = []
             lines.extend(
                 f"**[饥荒]** {md_escape(new)} **已改名**（{md_escape(old)} → {md_escape(new)}）"
@@ -182,8 +307,6 @@ class ServerMonitor:
             if lines:
                 messages.append("\n".join(lines))
 
-        skip_join_leave = just_online and bool(config.get("notify_online_offline", True))
-        if bool(config.get("notify_join_leave", True)) and not skip_join_leave:
             if joined or left:
                 chunk: list[str] = []
                 missing_ku: list[str] = []
@@ -192,7 +315,12 @@ class ServerMonitor:
                     if not (player.userid or "").startswith("KU_"):
                         missing_ku.append(player.name or "未知")
                 for player in left:
-                    chunk.append(_join_leave_line(server, player, joined=False))
+                    fallback = self.store.known_prefab(player)
+                    chunk.append(
+                        _join_leave_line(
+                            server, player, joined=False, prefab_fallback=fallback
+                        )
+                    )
                 if missing_ku:
                     names = "、".join(md_escape(n) for n in missing_ku)
                     sample = missing_ku[0]
@@ -214,15 +342,71 @@ class ServerMonitor:
                         f"（{new_count}/{server.max_connections or '?'}{hint}）"
                     )
 
+        pending_keys = set(next_pending)
+        snapshot_players = {
+            key: player for key, player in incoming.items() if key not in pending_keys
+        }
         self.last_server = server
         self.snapshot = Snapshot(
             found=True,
             missing_streak=0,
             server=server,
-            players=incoming,
+            players=snapshot_players,
+            pending=next_pending,
             connected=server.player_count,
         )
         return joined, left, messages
+
+
+def _resolve_prev_key(
+    player: LobbyPlayer,
+    prev_players: dict[str, LobbyPlayer],
+    prev_by_user: dict[str, str],
+    prev_by_net: dict[str, str],
+    prev_by_name: dict[str, str],
+) -> str:
+    """用 KU_ / SteamID / 昵称交叉匹配上一轮的同一个人。"""
+    if player.key in prev_players:
+        return player.key
+    if player.userid:
+        key = prev_by_user.get(player.userid)
+        if key:
+            return key
+    if player.netid:
+        key = prev_by_net.get(player.netid)
+        if key:
+            return key
+    name = (player.name or "").strip().lower()
+    if name:
+        key = prev_by_name.get(name)
+        if key:
+            return key
+    return ""
+
+
+def _take_pending(
+    pending: dict[str, PendingJoin], player: LobbyPlayer
+) -> PendingJoin | None:
+    item = pending.pop(player.key, None)
+    if item is not None:
+        return item
+    if player.userid:
+        for key, pending_item in list(pending.items()):
+            if pending_item.player.userid == player.userid:
+                pending.pop(key)
+                return pending_item
+    if player.netid:
+        for key, pending_item in list(pending.items()):
+            if pending_item.player.netid == player.netid:
+                pending.pop(key)
+                return pending_item
+    name = (player.name or "").strip().lower()
+    if name:
+        for key, pending_item in list(pending.items()):
+            if (pending_item.player.name or "").strip().lower() == name:
+                pending.pop(key)
+                return pending_item
+    return None
 
 
 def md_escape(text: str) -> str:
@@ -274,6 +458,11 @@ def format_player_table(players: list[LobbyPlayer]) -> str:
 
 def _online_digest(server: LobbyServer) -> list[str]:
     if not server.real_players:
+        if server.player_count > 0:
+            return [
+                f"当前在线 {server.player_count}/{server.max_connections or '?'}"
+                "（玩家名单暂不可用）"
+            ]
         return ["当前在线：无人"]
     lines = [f"当前在线 {len(server.real_players)}/{server.max_connections or '?'}"]
     table = format_player_table(server.real_players)
@@ -283,9 +472,14 @@ def _online_digest(server: LobbyServer) -> list[str]:
     return lines
 
 
-def _join_leave_line(server: LobbyServer, player: LobbyPlayer, joined: bool) -> str:
+def _join_leave_line(
+    server: LobbyServer,
+    player: LobbyPlayer,
+    joined: bool,
+    prefab_fallback: str = "",
+) -> str:
     action = "进入服务器" if joined else "离开服务器"
-    char = character_name(player.prefab)
+    char = character_name(prefab_fallback or player.prefab)
     pid = player.display_id()
     name = md_escape(player.name or "未知玩家")
     return (
@@ -343,6 +537,8 @@ def format_status(
             lines.append(table)
     elif token_warning:
         lines.append("暂无玩家详情")
+    elif server.player_count > 0:
+        lines.append(f"在线 {server.player_count} 人，玩家名单暂不可用")
     else:
         lines.append("当前无人在线")
     if error:

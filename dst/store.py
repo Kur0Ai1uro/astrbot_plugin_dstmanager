@@ -11,12 +11,12 @@ from typing import Any
 
 from astrbot.api import logger
 
-from .lobby import LobbyPlayer
+from .lobby import KU_ID, LobbyPlayer
 
 PLUGIN_NAME = "astrbot_plugin_dst"
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 TZ_SHANGHAI = timezone(timedelta(hours=8))
-_KU_LINE = re.compile(r"^(KU_[A-Za-z0-9]+)\s*=\s*(.+?)\s*$")
+_KU_LINE = re.compile(rf"^({KU_ID})\s*=\s*(.+?)\s*$")
 
 
 def _now_iso() -> str:
@@ -284,6 +284,13 @@ class PluginStore:
             if ku:
                 player.userid = ku
         return players
+
+    def known_prefab(self, player: LobbyPlayer) -> str:
+        """给刚进服还没读到角色的人兜底显示上次的角色。"""
+        row = self._find_row(player)
+        if not row:
+            return ""
+        return str(row.get("prefab") or "").strip()
 
     def _backfill_ku(self) -> None:
         changed = False

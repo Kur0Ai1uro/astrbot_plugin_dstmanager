@@ -7,7 +7,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 
 try:
-    from dst.lobby import LobbyClient, LobbyError, apply_details
+    from dst.lobby import KU_ID, LobbyClient, LobbyError, apply_details
     from dst.monitor import (
         ServerMonitor,
         format_commands,
@@ -29,7 +29,7 @@ try:
     )
     from dst.store import PluginStore
 except ImportError:  # AstrBot 把插件当包加载时
-    from .dst.lobby import LobbyClient, LobbyError, apply_details
+    from .dst.lobby import KU_ID, LobbyClient, LobbyError, apply_details
     from .dst.monitor import (
         ServerMonitor,
         format_commands,
@@ -104,7 +104,7 @@ HELP_MARKDOWN = """**饥荒助手** · `/指令 参数`
     "astrbot_plugin_dst",
     "yourname",
     "饥荒联机版助手：大厅监测、玩家进出推送、物品/玩家/指令检索",
-    "1.2.5",
+    "1.3.0",
 )
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -162,11 +162,12 @@ class Main(Star):
         sessions = self.store.list_subscriptions()
         if not sessions:
             return
-        chain = MessageChain().message(text)
-        if hasattr(chain, "use_markdown"):
-            chain.use_markdown(True)
         for umo in sessions:
             try:
+                # 每个会话单独建一条链，避免适配器消费后影响后面的会话。
+                chain = MessageChain().message(text)
+                if hasattr(chain, "use_markdown"):
+                    chain.use_markdown(True)
                 await self.context.send_message(umo, chain)
             except Exception as exc:
                 logger.warning(f"向订阅会话推送失败：{exc}")
@@ -201,6 +202,11 @@ class Main(Star):
                 details = await client.fetch_details(server.region, server.row_id, token)
                 apply_details(server, details)
                 self.store.enrich_players(server.players)
+                for player in server.players:
+                    if not (player.prefab or "").strip():
+                        fallback = self.store.known_prefab(player)
+                        if fallback:
+                            player.prefab = fallback
             except LobbyError as exc:
                 self.monitor.last_token_warning = str(exc)
         elif not token:
@@ -231,9 +237,9 @@ class Main(Star):
         parts = (text or "").split()
         if len(parts) < 2:
             return "", ""
-        if re.fullmatch(r"KU_[A-Za-z0-9]+", parts[-1], re.I):
+        if re.fullmatch(KU_ID, parts[-1], re.I):
             return " ".join(parts[:-1]).strip(), parts[-1]
-        if re.fullmatch(r"KU_[A-Za-z0-9]+", parts[0], re.I):
+        if re.fullmatch(KU_ID, parts[0], re.I):
             return " ".join(parts[1:]).strip(), parts[0]
         return " ".join(parts[:-1]).strip(), parts[-1]
 
@@ -289,7 +295,7 @@ class Main(Star):
                 "**用法**\n\n`/饥荒玩家 --new \"昵称\" KU_xxxxxxxx`",
             )
             return
-        if not re.fullmatch(r"KU_[A-Za-z0-9]+", ku, re.I):
+        if not re.fullmatch(KU_ID, ku, re.I):
             yield self._md(event, f"KU_ID 格式不对：`{ku}`。应类似 `KU_xxxxxxxx`。")
             return
         result = await self.store.add_ku_mapping(name, ku)
@@ -377,7 +383,7 @@ class Main(Star):
                 "昵称要和游戏里完全一致。",
             )
             return
-        if not re.fullmatch(r"KU_[A-Za-z0-9]+", userid, re.I):
+        if not re.fullmatch(KU_ID, userid, re.I):
             yield self._md(
                 event,
                 f"KU_ID 格式不对：`{userid}`。应类似 `KU_xxxxxxxx`。",

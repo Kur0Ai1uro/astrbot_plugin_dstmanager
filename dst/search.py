@@ -8,6 +8,11 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+try:
+    from .lobby import KU_ID
+except ImportError:  # 单独加载 search.py 时
+    KU_ID = r"KU_[A-Za-z0-9_-]+"
+
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 ITEMS_PATH = PLUGIN_DIR / "data" / "items.json"
 COMMANDS_PATH = PLUGIN_DIR / "data" / "commands.json"
@@ -114,7 +119,7 @@ def parse_player_admin(text: str) -> tuple[str, str, str] | None:
         if len(rest) == 1 and rest[0].lower() == "-a":
             return "delete-all", "", ""
         return "delete", " ".join(rest).strip(), ""
-    if len(rest) < 2 or not re.fullmatch(r"KU_[A-Za-z0-9]+", rest[-1], re.I):
+    if len(rest) < 2 or not re.fullmatch(KU_ID, rest[-1], re.I):
         return "new", "", ""
     return "new", " ".join(rest[:-1]).strip(), rest[-1]
 
@@ -173,9 +178,9 @@ def parse_bind_args(text: str) -> tuple[str, str]:
     if not any(token.startswith("-") for token in tokens):
         if len(tokens) < 2:
             return "", ""
-        if re.fullmatch(r"KU_[A-Za-z0-9]+", tokens[-1], re.I):
+        if re.fullmatch(KU_ID, tokens[-1], re.I):
             return " ".join(tokens[:-1]).strip(), tokens[-1]
-        if re.fullmatch(r"KU_[A-Za-z0-9]+", tokens[0], re.I):
+        if re.fullmatch(KU_ID, tokens[0], re.I):
             return " ".join(tokens[1:]).strip(), tokens[0]
         return "", ""
     name = ""

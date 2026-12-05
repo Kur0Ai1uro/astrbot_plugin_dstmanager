@@ -18,8 +18,9 @@ REGIONS = ("ap-east-1", "ap-southeast-1", "us-east-1", "eu-central-1")
 LIST_URL = "https://lobby-v2-cdn.klei.com/{region}-{platform}.json.gz"
 DETAIL_URL = "https://lobby-v2-{region}.klei.com/lobby/read"
 
-_KEY_RE = re.compile(r"([{\s,])([A-Za-z_]\w*)\s*=")
-_TRAIL_COMMA_RE = re.compile(r",(\s*[}\]])")
+# Klei 的 KU_ 是 Base64URL 风格，可能带下划线和连字符。
+KU_ID = r"KU_[A-Za-z0-9_-]+"
+KU_ID_RE = re.compile(KU_ID)
 
 
 _PLACEHOLDER_NAMES = frozenset(
@@ -47,7 +48,8 @@ class LobbyPlayer:
 
     @property
     def key(self) -> str:
-        return self.netid or self.userid or self.name
+        # KU_（持久账号 ID）最稳定，其次 SteamID，最后才退回昵称。
+        return self.userid or self.netid or self.name
 
     def display_id(self) -> str:
         if self.userid and self.userid.startswith("KU_"):
@@ -90,6 +92,7 @@ class LobbyServer:
     days_elapsed_in_season: int | None = None
     days_left_in_season: int | None = None
     players: list[LobbyPlayer] = field(default_factory=list)
+    roster_known: bool = False
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -238,6 +241,7 @@ class LobbyClient:
             regions = [region]
 
         last_error: Exception | None = None
+        fetched_any = False
         for current in regions:
             try:
                 servers = await self.fetch_list(current, platform)
@@ -245,6 +249,7 @@ class LobbyClient:
                 last_error = exc
                 logger.warning(f"查询大厅 {current} 失败：{exc}")
                 continue
+            fetched_any = True
             matched = match_servers(servers, name=name, ip=ip, port=port)
             if matched:
                 return matched, current
@@ -257,12 +262,16 @@ class LobbyClient:
                     servers = await self.fetch_list(current, platform)
                 except LobbyError as exc:
                     last_error = exc
+                    logger.warning(f"查询大厅 {current} 失败：{exc}")
                     continue
+                fetched_any = True
                 matched = match_servers(servers, name=name, ip=ip, port=port)
                 if matched:
                     return matched, current
 
-        if last_error and not name and not ip:
+        # 只有所有地区的列表都请求失败才算“查询失败”；
+        # 只要有一个地区拿到了列表，返回空列表就是真的没找到房间。
+        if not fetched_any and last_error is not None:
             raise last_error
         return [], region if region != "auto" else ""
 
@@ -299,10 +308,39 @@ def _int_field(value: Any, fallback: int) -> int:
         return fallback
 
 
+def _bool_field(value: Any, fallback: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "1", "yes", "on"}:
+            return True
+        if text in {"false", "0", "no", "off", ""}:
+            return False
+    return fallback
+
+
+def _players_raw_empty(raw: Any) -> bool:
+    if raw is None:
+        return True
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return True
+        if text.startswith("return"):
+            text = text[6:].strip()
+        return bool(re.fullmatch(r"\{\s*\}|\{\s*\};?", text)) or text == "[]"
+    if isinstance(raw, (list, dict)):
+        return not raw
+    return False
+
+
 def apply_details(server: LobbyServer, details: dict[str, Any]) -> LobbyServer:
     server.raw.update(details)
     if "connected" in details:
-        server.connected = _int_field(details.get("connected"), 0)
+        server.connected = _int_field(details.get("connected"), server.connected)
     if "maxconnections" in details:
         server.max_connections = _int_field(
             details.get("maxconnections"), server.max_connections
@@ -310,7 +348,7 @@ def apply_details(server: LobbyServer, details: dict[str, Any]) -> LobbyServer:
     server.season = str(details.get("season") or server.season)
     server.mode = str(details.get("mode") or server.mode)
     if "serverpaused" in details:
-        server.paused = bool(details.get("serverpaused"))
+        server.paused = _bool_field(details.get("serverpaused"), server.paused)
     players_raw = details.get("players")
     if players_raw is None:
         players_raw = details.get("player")
@@ -320,9 +358,15 @@ def apply_details(server: LobbyServer, details: dict[str, Any]) -> LobbyServer:
     if parsed_players:
         server.players = parsed_players
         server.connected = len(parsed_players)
-    elif players_raw not in (None, ""):
+        server.roster_known = True
+    elif _players_raw_empty(players_raw):
         server.players = []
-        server.connected = 0
+        server.roster_known = True
+    else:
+        # 详情里确实有玩家数据，但这次没解析出来：不要顺着把 connected 清成 0，
+        # 否则状态会显示 0 人，进出推送也会一起消失。
+        server.players = []
+        server.roster_known = False
     world = parse_world_data(details.get("data"))
     if world.get("day") is not None:
         server.day = int(world["day"])
@@ -341,8 +385,9 @@ def parse_players(raw: Any) -> list[LobbyPlayer]:
     if isinstance(raw, list):
         return [_player_from_dict(x) for x in raw if isinstance(x, dict)]
     if isinstance(raw, dict):
-        if all(str(k).isdigit() for k in raw):
-            return [_player_from_dict(v) for v in raw.values() if isinstance(v, dict)]
+        if _looks_like_array_table(raw):
+            ordered = [raw[k] for k in sorted(raw, key=lambda x: int(str(x)))]
+            return [_player_from_dict(v) for v in ordered if isinstance(v, dict)]
         return [_player_from_dict(raw)]
     if not isinstance(raw, str):
         return []
@@ -358,7 +403,11 @@ def parse_players(raw: Any) -> list[LobbyPlayer]:
         logger.warning(f"解析大厅玩家列表失败：{exc}")
         return []
     if isinstance(data, dict):
-        values = list(data.values()) if _looks_like_array_table(data) else [data]
+        values = (
+            [data[k] for k in sorted(data, key=lambda x: int(str(x)))]
+            if _looks_like_array_table(data)
+            else [data]
+        )
         parsed = [_player_from_dict(v) for v in values if isinstance(v, dict)]
     elif isinstance(data, list):
         parsed = [_player_from_dict(v) for v in data if isinstance(v, dict)]
@@ -406,8 +455,8 @@ def _server_from_list_item(
         name=str(item.get("name") or ""),
         addr=str(item.get("__addr") or item.get("addr") or ""),
         port=port_i,
-        connected=int(item.get("connected") or 0),
-        max_connections=int(item.get("maxconnections") or 0),
+        connected=_int_field(item.get("connected"), 0),
+        max_connections=_int_field(item.get("maxconnections"), 0),
         season=str(item.get("season") or ""),
         mode=str(item.get("mode") or ""),
         intent=str(item.get("intent") or ""),
@@ -459,7 +508,10 @@ def _looks_like_array_table(data: dict[str, Any]) -> bool:
 
 
 def _players_from_regex(text: str) -> list[LobbyPlayer]:
-    blocks = re.split(r"\}\s*,\s*\{", text)
+    # 兼容 return { {...}, {...} } 与 return { [1] = {...}, [2] = {...} } 两种写法。
+    blocks = re.split(
+        r"\}\s*[,;]\s*(?:\[\s*\d+\s*\]\s*=\s*)?\{", text
+    )
     players: list[LobbyPlayer] = []
     for block in blocks:
         name = _re_field(block, "name")
@@ -471,7 +523,7 @@ def _players_from_regex(text: str) -> list[LobbyPlayer]:
             or _re_field(block, "user_id")
         )
         if not userid:
-            ku_match = re.search(r"KU_[A-Za-z0-9]+", block)
+            ku_match = KU_ID_RE.search(block)
             userid = ku_match.group(0) if ku_match else ""
         if name or netid or userid:
             players.append(
@@ -487,14 +539,56 @@ def _players_from_regex(text: str) -> list[LobbyPlayer]:
     return players
 
 
+_LUA_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+}
+
+
+def _lua_unescape(text: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char != "\\" or index + 1 >= len(text):
+            out.append(char)
+            index += 1
+            continue
+        nxt = text[index + 1]
+        if nxt.isdigit():
+            digits = nxt
+            index += 2
+            while index < len(text) and len(digits) < 3 and text[index].isdigit():
+                digits += text[index]
+                index += 1
+            try:
+                out.append(chr(int(digits)))
+            except ValueError:
+                out.append(digits)
+            continue
+        out.append(_LUA_ESCAPES.get(nxt, nxt))
+        index += 2
+    return "".join(out)
+
+
 def _re_field(block: str, key: str) -> str:
-    quoted = re.search(rf'{key}\s*=\s*"([^"]*)"', block)
+    name = re.escape(key)
+    prefix = rf"(?<![\w])(?:{name}|[\"']{name}[\"'])\s*=\s*"
+    quoted = re.search(prefix + r'"((?:\\.|[^"\\])*)"', block)
     if quoted:
-        return quoted.group(1)
-    quoted = re.search(rf"{key}\s*=\s*'([^']*)'", block)
+        return _lua_unescape(quoted.group(1))
+    quoted = re.search(prefix + r"'((?:\\.|[^'\\])*)'", block)
     if quoted:
-        return quoted.group(1)
-    bare = re.search(rf"{key}\s*=\s*([A-Za-z_][\w]*)", block)
+        return _lua_unescape(quoted.group(1))
+    bare = re.search(prefix + r"([A-Za-z_]\w*)", block)
     return bare.group(1) if bare else ""
 
 
@@ -507,12 +601,196 @@ def _decode_maybe_gzip(raw: bytes) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
+_LUA_NUMBER_RE = re.compile(
+    r"-?(?:0[xX][0-9A-Fa-f]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)"
+)
+_LUA_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class _LuaParser:
+    """解析 Klei 返回的 Lua 表字面量。
+
+    支持 ``{ ... }`` 数组表、``key = value``、``[1] = value``、
+    ``["key"] = value``、嵌套表、带转义的字符串、数字、布尔和 nil。
+    """
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+        self.length = len(text)
+
+    def parse(self) -> Any:
+        self._skip_space()
+        if self._match_keyword("return"):
+            self._skip_space()
+        value = self._parse_value()
+        self._skip_space()
+        return value
+
+    def _match_keyword(self, word: str) -> bool:
+        if not self.text.startswith(word, self.pos):
+            return False
+        end = self.pos + len(word)
+        if end < self.length:
+            nxt = self.text[end]
+            if nxt.isalnum() or nxt == "_":
+                return False
+        self.pos = end
+        return True
+
+    def _skip_space(self) -> None:
+        while self.pos < self.length:
+            char = self.text[self.pos]
+            if char.isspace():
+                self.pos += 1
+                continue
+            if self.text.startswith("--", self.pos):
+                self.pos += 2
+                if self.text.startswith("[[", self.pos):
+                    end = self.text.find("]]", self.pos + 2)
+                    self.pos = self.length if end < 0 else end + 2
+                else:
+                    end = self.text.find("\n", self.pos)
+                    self.pos = self.length if end < 0 else end + 1
+                continue
+            break
+
+    def _parse_value(self) -> Any:
+        if self.pos >= self.length:
+            raise ValueError("内容不完整")
+        char = self.text[self.pos]
+        if char == "{":
+            return self._parse_table()
+        if char in {'"', "'"}:
+            return self._parse_string()
+        number = _LUA_NUMBER_RE.match(self.text, self.pos)
+        if number:
+            raw = number.group(0)
+            self.pos = number.end()
+            unsigned = raw.lstrip("-")
+            if unsigned.lower().startswith("0x"):
+                return int(raw, 16)
+            if "." in raw or "e" in raw.lower():
+                return float(raw)
+            return int(raw)
+        ident = _LUA_IDENT_RE.match(self.text, self.pos)
+        if ident:
+            self.pos = ident.end()
+            word = ident.group(0)
+            lowered = word.lower()
+            if lowered == "true":
+                return True
+            if lowered == "false":
+                return False
+            if lowered == "nil":
+                return None
+            return word
+        raise ValueError(f"无法识别的内容：{self.text[self.pos:self.pos + 20]!r}")
+
+    def _parse_string(self) -> str:
+        quote = self.text[self.pos]
+        self.pos += 1
+        chunks: list[str] = []
+        while self.pos < self.length:
+            char = self.text[self.pos]
+            if char == quote:
+                self.pos += 1
+                return "".join(chunks)
+            if char == "\\" and self.pos + 1 < self.length:
+                nxt = self.text[self.pos + 1]
+                if nxt.isdigit():
+                    digits = nxt
+                    self.pos += 2
+                    while (
+                        self.pos < self.length
+                        and len(digits) < 3
+                        and self.text[self.pos].isdigit()
+                    ):
+                        digits += self.text[self.pos]
+                        self.pos += 1
+                    chunks.append(chr(int(digits)))
+                    continue
+                chunks.append(_LUA_ESCAPES.get(nxt, nxt))
+                self.pos += 2
+                continue
+            chunks.append(char)
+            self.pos += 1
+        raise ValueError("字符串没有闭合")
+
+    def _parse_table(self) -> Any:
+        self.pos += 1  # {
+        array: list[Any] = []
+        mapping: dict[Any, Any] = {}
+        keyed = False
+        while True:
+            self._skip_space()
+            if self.pos >= self.length:
+                raise ValueError("表没有闭合")
+            if self.text[self.pos] == "}":
+                self.pos += 1
+                break
+            if self.text[self.pos] == "[":
+                self.pos += 1
+                self._skip_space()
+                key = self._parse_value()
+                self._skip_space()
+                if self.pos >= self.length or self.text[self.pos] != "]":
+                    raise ValueError("表键缺少 ]")
+                self.pos += 1
+                self._skip_space()
+                if self.pos >= self.length or self.text[self.pos] != "=":
+                    raise ValueError("表键缺少 =")
+                self.pos += 1
+                self._skip_space()
+                value = self._parse_value()
+                try:
+                    mapping[key] = value
+                except TypeError:
+                    mapping[str(key)] = value
+                keyed = True
+            else:
+                ident = _LUA_IDENT_RE.match(self.text, self.pos)
+                take_as_key = False
+                if ident:
+                    probe = ident.end()
+                    while probe < self.length and self.text[probe] in " \t\r\n":
+                        probe += 1
+                    if (
+                        probe < self.length
+                        and self.text[probe] == "="
+                        and not self.text.startswith("==", probe)
+                    ):
+                        take_as_key = True
+                if take_as_key and ident:
+                    self.pos = ident.end()
+                    self._skip_space()
+                    self.pos += 1  # =
+                    self._skip_space()
+                    mapping[ident.group(0)] = self._parse_value()
+                    keyed = True
+                else:
+                    array.append(self._parse_value())
+            self._skip_space()
+            if self.pos < self.length and self.text[self.pos] in ",;":
+                self.pos += 1
+                continue
+            if self.pos < self.length and self.text[self.pos] == "}":
+                self.pos += 1
+                break
+            if self.pos >= self.length:
+                raise ValueError("表没有闭合")
+            raise ValueError(
+                f"表内出现意外字符：{self.text[self.pos:self.pos + 20]!r}"
+            )
+        if not keyed:
+            return array
+        for index, value in enumerate(array, 1):
+            mapping.setdefault(index, value)
+        return mapping
+
+
 def _lua_to_obj(text: str) -> Any:
-    s = text.strip()
-    if s.startswith("return"):
-        s = s[6:].strip()
-    s = _KEY_RE.sub(r'\1"\2":', s)
-    s = s.replace("true", "true").replace("false", "false")
-    s = re.sub(r"\bnil\b", "null", s)
-    s = _TRAIL_COMMA_RE.sub(r"\1", s)
-    return json.loads(s)
+    try:
+        return _LuaParser(text).parse()
+    except (IndexError, ValueError) as exc:
+        raise ValueError(f"Lua 表解析失败：{exc}") from exc
