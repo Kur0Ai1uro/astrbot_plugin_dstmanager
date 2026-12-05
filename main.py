@@ -102,9 +102,9 @@ HELP_MARKDOWN = """**饥荒助手** · `/指令 参数`
 
 @register(
     "astrbot_plugin_dst",
-    "yourname",
+    "Kur0Ai1uro",
     "饥荒联机版助手：大厅监测、玩家进出推送、物品/玩家/指令检索",
-    "1.3.0",
+    "1.3.1",
 )
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -202,11 +202,6 @@ class Main(Star):
                 details = await client.fetch_details(server.region, server.row_id, token)
                 apply_details(server, details)
                 self.store.enrich_players(server.players)
-                for player in server.players:
-                    if not (player.prefab or "").strip():
-                        fallback = self.store.known_prefab(player)
-                        if fallback:
-                            player.prefab = fallback
             except LobbyError as exc:
                 self.monitor.last_token_warning = str(exc)
         elif not token:
