@@ -104,7 +104,7 @@ HELP_MARKDOWN = """**饥荒助手** · `/指令 参数`
     "astrbot_plugin_dst",
     "Kur0Ai1uro",
     "饥荒联机版助手：大厅监测、玩家进出推送、物品/玩家/指令检索",
-    "1.3.1",
+    "1.3.2",
 )
 class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -168,9 +168,11 @@ class Main(Star):
                 chain = MessageChain().message(text)
                 if hasattr(chain, "use_markdown"):
                     chain.use_markdown(True)
-                await self.context.send_message(umo, chain)
+                sent = await self.context.send_message(umo, chain)
+                if sent is False:
+                    logger.warning(f"订阅会话没有对应的消息平台，推送被跳过：{umo}")
             except Exception as exc:
-                logger.warning(f"向订阅会话推送失败：{exc}")
+                logger.warning(f"向订阅会话推送失败：{umo}：{exc}")
 
     async def _fresh_server(self):
         name = str(self.config.get("server_name") or "").strip()
@@ -506,9 +508,16 @@ class Main(Star):
     @dst.command("订阅", alias={"subscribe"})
     async def cmd_subscribe(self, event: AstrMessageEvent):
         """管理员：让机器人向当前群推送进出和开关服"""
-        added = await self.store.add_subscription(event.unified_msg_origin)
-        if added:
+        status = await self.store.bind_subscription(
+            _subscription_target(event), str(event.unified_msg_origin or "")
+        )
+        if status == "added":
             yield self._md(event, "**已订阅**\n\n进出变化会推到这个会话。")
+        elif status == "rebound":
+            yield self._md(
+                event,
+                "**已重新绑定**\n\n这个会话之前记下的推送目标已经失效，进出现在会推到这里。",
+            )
         else:
             yield self._md(event, "**已订阅**\n\n这个会话已经订阅过了。")
 
@@ -523,8 +532,35 @@ class Main(Star):
     @dst.command("取消订阅", alias={"unsubscribe"})
     async def cmd_unsubscribe(self, event: AstrMessageEvent):
         """管理员：取消当前群的推送"""
-        removed = await self.store.remove_subscription(event.unified_msg_origin)
+        removed = await self.store.remove_subscription(
+            _subscription_target(event), str(event.unified_msg_origin or "")
+        )
         if removed:
             yield self._md(event, "**已取消订阅**")
         else:
             yield self._md(event, "**未订阅**\n\n这个会话本来就没有订阅。")
+
+
+def _subscription_target(event) -> str:
+    """推送目标用群号或私聊对象，不用隔离对话改写后的会话号。"""
+    platform_id = ""
+    get_platform = getattr(event, "get_platform_id", None)
+    if callable(get_platform):
+        platform_id = str(get_platform() or "")
+    message_type = ""
+    get_type = getattr(event, "get_message_type", None)
+    if callable(get_type):
+        kind = get_type()
+        message_type = str(getattr(kind, "value", "") or kind or "")
+    group_id = ""
+    get_group = getattr(event, "get_group_id", None)
+    if callable(get_group):
+        group_id = str(get_group() or "")
+    if platform_id and message_type and group_id:
+        return f"{platform_id}:{message_type}:{group_id}"
+    raw = str(getattr(event, "unified_msg_origin", "") or "")
+    if group_id and raw.count(":") >= 2:
+        platform, kind, _session = raw.split(":", 2)
+        if platform and kind:
+            return f"{platform}:{kind}:{group_id}"
+    return raw

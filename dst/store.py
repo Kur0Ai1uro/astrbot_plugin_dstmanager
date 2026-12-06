@@ -19,6 +19,24 @@ TZ_SHANGHAI = timezone(timedelta(hours=8))
 _KU_LINE = re.compile(rf"^({KU_ID})\s*=\s*(.+?)\s*$")
 
 
+def canonical_umo(umo: str) -> str:
+    """群推送统一成「平台:GroupMessage:群号」。
+
+    隔离对话会把同一个群记成 ``发送者_群号``。QQ 官方机器人更是只剩发送者，
+    主动推送却按群号找会话，对不上就静默丢掉。
+    """
+    text = (umo or "").strip()
+    parts = text.split(":", 2)
+    if len(parts) != 3:
+        return text
+    platform, message_type, session_id = parts
+    if message_type == "GroupMessage" and "_" in session_id:
+        session_id = session_id.rsplit("_", 1)[-1]
+    if not platform or not message_type or not session_id:
+        return text
+    return f"{platform}:{message_type}:{session_id}"
+
+
 def _now_iso() -> str:
     return datetime.now(TZ_SHANGHAI).isoformat(timespec="seconds")
 
@@ -74,6 +92,7 @@ class PluginStore:
         self.subscriptions: list[str] = [
             str(x) for x in sessions if isinstance(x, str) and x
         ]
+        self._migrate_subscriptions()
         self.ku_by_name: dict[str, str] = {}
         self._load_ku_maps()
         self._backfill_ku()
@@ -436,24 +455,99 @@ class PluginStore:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [row for _, row in scored]
 
-    def list_subscriptions(self) -> list[str]:
-        return list(self.subscriptions)
-
-    async def add_subscription(self, umo: str) -> bool:
-        async with self._lock:
-            if umo in self.subscriptions:
-                return False
-            self.subscriptions.append(umo)
-            await self._write_json(
-                self._subs_path, {"sessions": self.subscriptions}
+    def _migrate_subscriptions(self) -> None:
+        """隔离会话会把群推送记成「发送者_群号」或只剩发送者。能还原成群号的先折回去。"""
+        folded: list[str] = []
+        seen: set[str] = set()
+        changed = False
+        for item in self.subscriptions:
+            canon = canonical_umo(item)
+            if canon != item:
+                changed = True
+            if not canon or canon in seen:
+                changed = True
+                continue
+            seen.add(canon)
+            folded.append(canon)
+        if not changed:
+            return
+        self.subscriptions = folded
+        try:
+            self._subs_path.write_text(
+                json.dumps({"sessions": folded}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
             )
-            return True
+        except OSError as exc:
+            logger.warning(f"整理订阅会话失败：{exc}")
 
-    async def remove_subscription(self, umo: str) -> bool:
+    def list_subscriptions(self) -> list[str]:
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in self.subscriptions:
+            canon = canonical_umo(item)
+            if not canon or canon in seen:
+                continue
+            seen.add(canon)
+            result.append(canon)
+        return result
+
+    async def bind_subscription(self, target: str, obsolete: str = "") -> str:
+        """把推送绑到当前群或私聊。返回 added、rebound、already。"""
+        target = canonical_umo(target)
+        obsolete = (obsolete or "").strip()
+        if not target:
+            return "already"
         async with self._lock:
-            if umo not in self.subscriptions:
+            had_stale = any(
+                item != target and canonical_umo(item) != target
+                and (
+                    item == obsolete
+                    or (obsolete and canonical_umo(item) == canonical_umo(obsolete))
+                )
+                for item in self.subscriptions
+            )
+            before = list(self.subscriptions)
+            before_keys = {canonical_umo(item) for item in before}
+            folded: list[str] = []
+            seen: set[str] = set()
+            for item in before:
+                canon = canonical_umo(item)
+                drop = canon == target or item == target
+                if obsolete and (item == obsolete or canon == canonical_umo(obsolete)):
+                    drop = True
+                if drop or not canon or canon in seen:
+                    continue
+                seen.add(canon)
+                folded.append(canon)
+            if target not in seen:
+                folded.append(target)
+            if folded != before:
+                self.subscriptions = folded
+                await self._write_json(
+                    self._subs_path, {"sessions": self.subscriptions}
+                )
+            after_keys = set(folded)
+            if target not in before_keys:
+                return "rebound" if had_stale or (before_keys - after_keys) else "added"
+            if had_stale or before_keys != after_keys:
+                return "rebound"
+            return "already"
+
+    async def remove_subscription(self, target: str, obsolete: str = "") -> bool:
+        target = canonical_umo(target)
+        obsolete = canonical_umo(obsolete) if obsolete else ""
+        keys = {item for item in (target, obsolete) if item}
+        if not keys:
+            return False
+        async with self._lock:
+            kept = [
+                item
+                for item in self.subscriptions
+                if item not in keys and canonical_umo(item) not in keys
+            ]
+            if len(kept) == len(self.subscriptions):
                 return False
-            self.subscriptions = [x for x in self.subscriptions if x != umo]
+            self.subscriptions = kept
             await self._write_json(
                 self._subs_path, {"sessions": self.subscriptions}
             )
